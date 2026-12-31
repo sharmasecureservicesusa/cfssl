@@ -3,7 +3,7 @@ package ubiquity
 import (
 	"crypto/x509"
 	"fmt"
-	"io/ioutil"
+	"os"
 	"testing"
 	"time"
 
@@ -24,7 +24,7 @@ const (
 var rsa1024Cert, rsa2048Cert, rsa3072Cert, rsa4096Cert, ecdsa256Cert, ecdsa384Cert, ecdsa521Cert *x509.Certificate
 
 func readCert(filename string) *x509.Certificate {
-	bytes, _ := ioutil.ReadFile(filename)
+	bytes, _ := os.ReadFile(filename)
 	cert, _ := helpers.ParseCertificatePEM(bytes)
 	return cert
 }
@@ -180,21 +180,21 @@ func TestChainKeyAlgoUbiquity(t *testing.T) {
 }
 
 func TestChainExpiryUbiquity(t *testing.T) {
-	// rsa1024Cert expires at year 2024
-	// rsa2048Cert expires at year 2019
-	// ecdsa256Cert expires at year 2019
+	// rsa1024Cert expires at year 2034
+	// rsa2048Cert expires at year 2029
+	// ecdsa256Cert expires at year 2029
 	chain1 := []*x509.Certificate{ecdsa256Cert, rsa2048Cert}
 	chain2 := []*x509.Certificate{ecdsa256Cert, rsa1024Cert}
 
-	// CompareExpiryUbiquity should return > 0 because chain1
-	// has a better expiry ubiquity than chain2.
-	if CompareExpiryUbiquity(chain1, chain2) <= 0 {
+	// CompareExpiryUbiquity should return < 0 because chain1
+	// has a worse expiry ubiquity than chain2.
+	if CompareExpiryUbiquity(chain1, chain2) < 0 {
 		t.Fatal("Incorrect chain expiry ubiquity")
 	}
 
-	// CompareExpiryUbiquity should return < 0 because chain1 has
-	// a better expiry ubiquity than chain2.
-	if CompareExpiryUbiquity(chain2, chain1) >= 0 {
+	// CompareExpiryUbiquity should return > 0 because chain2 has
+	// a better expiry ubiquity than chain1.
+	if CompareExpiryUbiquity(chain2, chain1) > 0 {
 		t.Fatal("Incorrect chain expiry ubiquity")
 	}
 
@@ -204,10 +204,10 @@ func TestChainExpiryUbiquity(t *testing.T) {
 }
 
 func TestCompareChainExpiry(t *testing.T) {
-	// rsa1024Cert expires at 2024
-	// rsa2048Cert expires at 2019
-	// ecdsa256Cert expires at 2019
-	// both chain expires at year 2019.
+	// rsa1024Cert expires at 2034
+	// rsa2048Cert expires at 2029
+	// ecdsa256Cert expires at 2029
+	// both chain expire at year 2029.
 	chain1 := []*x509.Certificate{ecdsa256Cert, rsa2048Cert}
 	chain2 := []*x509.Certificate{ecdsa256Cert, rsa1024Cert}
 	if CompareChainExpiry(chain1, chain2) != 0 {

@@ -8,7 +8,7 @@
 
 CFSSL is CloudFlare's PKI/TLS swiss army knife. It is both a command line
 tool and an HTTP API server for signing, verifying, and bundling TLS
-certificates. It requires Go 1.12+ to build.
+certificates. It requires Go 1.27+ to build.
 
 Note that certain linux distributions have certain algorithms removed
 (RHEL-based distributions in particular), so the golang from the
@@ -30,12 +30,13 @@ CFSSL consists of:
 ### Building
 
 Building cfssl requires a
-[working Go 1.12+ installation](http://golang.org/doc/install).
+[working Go 1.27+ installation](http://golang.org/doc/install).
 
 ```
 $ git clone git@github.com:cloudflare/cfssl.git
 $ cd cfssl
 $ make
+$ make install
 ```
 
 The resulting binaries will be in the bin folder:
@@ -60,28 +61,11 @@ You can set the `GOOS` and `GOARCH` environment variables to have Go cross compi
 
 ### Installation
 
-Installation requires a [working Go 1.14+ installation](http://golang.org/doc/install).
+Installation requires a [working Go 1.27+ installation](http://golang.org/doc/install).
 Alternatively, [prebuilt binaries are available](https://github.com/cloudflare/cfssl/releases)
 
 ```
-$ go get github.com/cloudflare/cfssl/cmd/cfssl
-```
-
-will download, build, and install the CFSSL tool.
-
-To install any of the other utility programs that are
-in this repo (for instance `cfssljson` in this case):
-
-```
-$ go get github.com/cloudflare/cfssl/cmd/cfssljson
-```
-
-This will download, build, and install the CFSSLJSON tool.
-
-And to simply install __all__ of the programs in this repo:
-
-```
-$ go get github.com/cloudflare/cfssl/cmd/...
+$ go install github.com/cloudflare/cfssl/cmd/...@latest
 ```
 
 This will download, build, and install all of the utility programs
@@ -298,7 +282,7 @@ OCSP server.
 ### Starting the API Server
 
 CFSSL comes with an HTTP-based API server; the endpoints are
-documented in `doc/api/intro.txt`. The server is started with the `serve`
+documented in [`doc/api/intro.txt`](doc/api/intro.txt). The server is started with the `serve`
 command:
 
 ```
@@ -353,7 +337,7 @@ for configuring and running the CA.
 verifying certificates. It can be installed with
 
 ```
-go get github.com/cloudflare/cfssl/cmd/mkbundle
+go install github.com/cloudflare/cfssl/cmd/mkbundle@latest
 ```
 
 It takes a collection of certificates, checks for CRL revocation (OCSP
@@ -393,22 +377,14 @@ filenames in the following way:
 Instead of saving to a file, you can pass `-stdout` to output the encoded
 contents to standard output.
 
-### Static Builds
+### Embedded Web Assets
 
-By default, the web assets are accessed from disk, based on their
-relative locations. If you wish to distribute a single,
-statically-linked, `cfssl` binary, you’ll want to embed these resources
-before building. This can by done with the
-[go.rice](https://github.com/GeertJohan/go.rice) tool.
-
-```
-pushd cli/serve && rice embed-go && popd
-```
-
-Then building with `go build` will use the embedded resources.
+The web assets served by `cfssl serve` are embedded in the binary with
+`go:embed`, so `go build` needs no extra step to produce a single `cfssl`
+binary that includes them.
 
 ### Additional Documentation
 
 Additional documentation can be found in the "doc" directory:
 
-* `api/intro.txt`: documents the API endpoints
+* [doc/api/intro.txt](doc/api/intro.txt): documents the API endpoints

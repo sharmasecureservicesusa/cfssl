@@ -3,8 +3,10 @@ package initca
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rsa"
-	"io/ioutil"
+	"crypto/x509"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +25,10 @@ var validKeyParams = []csr.KeyRequest{
 	{A: "ecdsa", S: 256},
 	{A: "ecdsa", S: 384},
 	{A: "ecdsa", S: 521},
+	{A: "ed25519"},
+	{A: "mldsa44"},
+	{A: "mldsa65"},
+	{A: "mldsa87"},
 }
 
 var validCAConfigs = []csr.CAConfig{
@@ -46,12 +52,15 @@ var csrFiles = []string{
 	"testdata/ecdsa256.csr",
 	"testdata/ecdsa384.csr",
 	"testdata/ecdsa521.csr",
+	"testdata/ed25519.csr",
 }
 
 var testRSACAFile = "testdata/5min-rsa.pem"
 var testRSACAKeyFile = "testdata/5min-rsa-key.pem"
 var testECDSACAFile = "testdata/5min-ecdsa.pem"
 var testECDSACAKeyFile = "testdata/5min-ecdsa-key.pem"
+var testED25519CAFile = "testdata/5min-ed25519.pem"
+var testED25519CAKeyFile = "testdata/5min-ed25519-key.pem"
 
 var invalidCryptoParams = []csr.KeyRequest{
 	// Weak Key
@@ -59,12 +68,14 @@ var invalidCryptoParams = []csr.KeyRequest{
 	// Bad param
 	{A: "rsaCrypto", S: 2048},
 	{A: "ecdsa", S: 2000},
+	// Invalid ML-DSA variant
+	{A: "mldsa99"},
 }
 
 func TestInitCA(t *testing.T) {
 	var req *csr.CertificateRequest
 	hostname := "cloudflare.com"
-	crl := "http://crl.cloudflare.com/655c6a9b-01c6-4eea-bf21-be690cc315e0.crl" //cert_uuid.crl
+	crl := "http://crl.cloudflare.com/655c6a9b-01c6-4eea-bf21-be690cc315e0.crl" // cert_uuid.crl
 	for _, param := range validKeyParams {
 		for _, caconfig := range validCAConfigs {
 			req = &csr.CertificateRequest{
@@ -160,9 +171,9 @@ func TestInitCA(t *testing.T) {
 			}
 			s.SetPolicy(CAPolicy())
 
-			// Sign RSA and ECDSA customer CSRs.
+			// Sign RSA, ECDSA and ed25519 customer CSRs.
 			for _, csrFile := range csrFiles {
-				csrBytes, err := ioutil.ReadFile(csrFile)
+				csrBytes, err := os.ReadFile(csrFile)
 				if err != nil {
 					t.Fatal("CSR loading error:", err)
 				}
@@ -209,7 +220,7 @@ func TestInvalidCAConfig(t *testing.T) {
 
 	_, _, _, err := New(req)
 	if err == nil {
-		t.Fatal("InitCA with bad CAConfig should fail:", err)
+		t.Fatalf("InitCA with bad CAConfig should fail: %v", invalidCAConfig)
 	}
 }
 func TestInvalidCryptoParams(t *testing.T) {
@@ -232,7 +243,7 @@ func TestInvalidCryptoParams(t *testing.T) {
 		}
 		_, _, _, err := New(req)
 		if err == nil {
-			t.Fatal("InitCA with bad params should fail:", err)
+			t.Fatalf("InitCA with bad CAConfig should fail: %v", invalidCAConfig)
 		}
 
 		if !strings.Contains(err.Error(), `"code":2400`) {
@@ -276,6 +287,43 @@ func TestValidations(t *testing.T) {
 
 func TestRenewRSA(t *testing.T) {
 	certPEM, err := RenewFromPEM(testRSACAFile, testRSACAKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// must parse ok
+	cert, err := helpers.ParseCertificatePEM(certPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !cert.IsCA {
+		t.Fatal("renewed CA certificate is not CA")
+	}
+
+	// cert expiry must be 5 minutes
+	expiry := cert.NotAfter.Sub(cert.NotBefore).Seconds()
+	if expiry >= 301 || expiry <= 299 {
+		t.Fatal("expiry is not correct:", expiry)
+	}
+
+	// check subject
+
+	if cert.Subject.CommonName != "" {
+		t.Fatal("Bad CommonName")
+	}
+
+	if len(cert.Subject.Country) != 1 || cert.Subject.Country[0] != "US" {
+		t.Fatal("Bad Subject")
+	}
+
+	if len(cert.Subject.Organization) != 1 || cert.Subject.Organization[0] != "CloudFlare, Inc." {
+		t.Fatal("Bad Subject")
+	}
+}
+
+func TestRenewED25519(t *testing.T) {
+	certPEM, err := RenewFromPEM(testED25519CAFile, testED25519CAKeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -355,8 +403,69 @@ func TestRenewMismatch(t *testing.T) {
 	}
 }
 
+func TestRenewMLDSA(t *testing.T) {
+	tests := []struct {
+		name    string
+		algo    string
+		params  mldsa.Parameters
+		sigAlgo x509.SignatureAlgorithm
+	}{
+		{name: "MLDSA44", algo: "mldsa44", params: mldsa.MLDSA44(), sigAlgo: x509.MLDSA44},
+		{name: "MLDSA65", algo: "mldsa65", params: mldsa.MLDSA65(), sigAlgo: x509.MLDSA65},
+		{name: "MLDSA87", algo: "mldsa87", params: mldsa.MLDSA87(), sigAlgo: x509.MLDSA87},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			certPEM, _, keyPEM, err := New(&csr.CertificateRequest{
+				CN:         "ML-DSA test CA",
+				KeyRequest: &csr.KeyRequest{A: tt.algo},
+			})
+			if err != nil {
+				t.Fatalf("creating CA: %v", err)
+			}
+			cert, err := helpers.ParseCertificatePEM(certPEM)
+			if err != nil {
+				t.Fatalf("parsing CA certificate: %v", err)
+			}
+			key, err := helpers.ParsePrivateKeyPEM(keyPEM)
+			if err != nil {
+				t.Fatalf("parsing CA key: %v", err)
+			}
+
+			renewedPEM, err := RenewFromSigner(cert, key)
+			if err != nil {
+				t.Fatalf("renewing CA: %v", err)
+			}
+			renewed, err := helpers.ParseCertificatePEM(renewedPEM)
+			if err != nil {
+				t.Fatalf("parsing renewed certificate: %v", err)
+			}
+			if err := renewed.CheckSignatureFrom(renewed); err != nil {
+				t.Fatalf("checking renewed certificate signature: %v", err)
+			}
+			if renewed.SignatureAlgorithm != tt.sigAlgo {
+				t.Fatalf("signature algorithm = %v, want %v", renewed.SignatureAlgorithm, tt.sigAlgo)
+			}
+			if renewed.PublicKeyAlgorithm != x509.MLDSA {
+				t.Fatalf("public key algorithm = %v, want ML-DSA", renewed.PublicKeyAlgorithm)
+			}
+			renewedPublicKey, ok := renewed.PublicKey.(*mldsa.PublicKey)
+			if !ok {
+				t.Fatalf("public key type = %T, want *mldsa.PublicKey", renewed.PublicKey)
+			}
+			if renewedPublicKey.Parameters() != tt.params {
+				t.Fatalf("parameters = %v, want %v", renewedPublicKey.Parameters(), tt.params)
+			}
+			if !renewedPublicKey.Equal(cert.PublicKey) {
+				t.Fatal("renewal changed the public key")
+			}
+		})
+	}
+}
+
 func TestRenew(t *testing.T) {
-	in, err := ioutil.ReadFile(testECDSACAFile)
+	in, err := os.ReadFile(testECDSACAFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +475,7 @@ func TestRenew(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	in, err = ioutil.ReadFile(testECDSACAKeyFile)
+	in, err = os.ReadFile(testECDSACAKeyFile)
 	if err != nil {
 		t.Fatal(err)
 	}

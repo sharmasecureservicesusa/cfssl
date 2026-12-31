@@ -3,24 +3,24 @@ package csr
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/pem"
-	"io/ioutil"
+	"os"
 	"testing"
 
 	"github.com/cloudflare/cfssl/errors"
 	"github.com/cloudflare/cfssl/helpers"
 )
 
-//TestNew validate the CertificateRequest created to return with a KeyRequest
-//in KeyRequest field
-
+// TestNew validate the CertificateRequest created to return with a KeyRequest
+// in KeyRequest field
 func TestNew(t *testing.T) {
-
 	if cr := New(); cr.KeyRequest == nil {
 		t.Fatalf("Should create a new, empty certificate request with KeyRequest")
 	}
@@ -43,6 +43,14 @@ func TestKeyRequest(t *testing.T) {
 	case *ecdsa.PrivateKey:
 		if kr.Algo() != "ecdsa" {
 			t.Fatal("ECDSA key generated, but expected", kr.Algo())
+		}
+	case ed25519.PrivateKey:
+		if kr.Algo() != "ed25519" {
+			t.Fatal("Ed25519 key generated, but expected", kr.Algo())
+		}
+	case *mldsa.PrivateKey:
+		if kr.Algo() != "mldsa44" && kr.Algo() != "mldsa65" && kr.Algo() != "mldsa87" {
+			t.Fatal("ML-DSA key generated, but expected", kr.Algo())
 		}
 	}
 }
@@ -115,7 +123,7 @@ func TestParseRequest(t *testing.T) {
 		Hosts:      []string{"cloudflare.com", "www.cloudflare.com", "192.168.0.1", "jdoe@example.com", "https://www.cloudflare.com"},
 		KeyRequest: NewKeyRequest(),
 		Extensions: []pkix.Extension{
-			pkix.Extension{
+			{
 				Id:    asn1.ObjectIdentifier{1, 2, 3, 4, 5},
 				Value: []byte("AgEB"),
 			},
@@ -313,6 +321,132 @@ func TestECGeneration(t *testing.T) {
 	}
 }
 
+func TestED25519Generation(t *testing.T) {
+	kr := &KeyRequest{A: "ed25519"}
+	priv, err := kr.Generate()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	_, ok := priv.(ed25519.PrivateKey)
+	if !ok {
+		t.Fatal("Expected ed25519 key")
+	}
+	if sa := kr.SigAlgo(); sa == x509.UnknownSignatureAlgorithm {
+		t.Fatal("Invalid signature algorithm!")
+	}
+}
+
+func TestMLDSAGeneration(t *testing.T) {
+	tests := []struct {
+		algo   string
+		params mldsa.Parameters
+		sigAlg x509.SignatureAlgorithm
+	}{
+		{"mldsa44", mldsa.MLDSA44(), x509.MLDSA44},
+		{"mldsa65", mldsa.MLDSA65(), x509.MLDSA65},
+		{"mldsa87", mldsa.MLDSA87(), x509.MLDSA87},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.algo, func(t *testing.T) {
+			kr := &KeyRequest{A: tt.algo}
+			priv, err := kr.Generate()
+			if err != nil {
+				t.Fatalf("Generate() failed: %v", err)
+			}
+			mldsaKey, ok := priv.(*mldsa.PrivateKey)
+			if !ok {
+				t.Fatalf("expected *mldsa.PrivateKey, got %T", priv)
+			}
+			pub := mldsaKey.PublicKey()
+			if pub.Parameters() != tt.params {
+				t.Fatalf("expected parameters %v, got %v", tt.params, pub.Parameters())
+			}
+			if sa := kr.SigAlgo(); sa != tt.sigAlg {
+				t.Fatalf("expected SigAlgo %v, got %v", tt.sigAlg, sa)
+			}
+		})
+	}
+}
+
+func TestMLDSAGenerationIgnoresSize(t *testing.T) {
+	kr := &KeyRequest{A: "mldsa65", S: 999}
+	priv, err := kr.Generate()
+	if err != nil {
+		t.Fatalf("Generate() should succeed ignoring Size: %v", err)
+	}
+	if _, ok := priv.(*mldsa.PrivateKey); !ok {
+		t.Fatalf("expected *mldsa.PrivateKey, got %T", priv)
+	}
+}
+
+func TestMLDSAUnknownVariant(t *testing.T) {
+	request := &KeyRequest{A: "mldsa99"}
+	if _, err := request.Generate(); err == nil {
+		t.Fatal("Generate() accepted an unknown ML-DSA variant")
+	}
+	if got := request.SigAlgo(); got != x509.UnknownSignatureAlgorithm {
+		t.Fatalf("SigAlgo() = %v, want UnknownSignatureAlgorithm", got)
+	}
+}
+
+func TestMLDSACertRequest(t *testing.T) {
+	tests := []string{"mldsa44", "mldsa65", "mldsa87"}
+	for _, algo := range tests {
+		t.Run(algo, func(t *testing.T) {
+			req := &CertificateRequest{
+				Names: []Name{
+					{
+						C:  "US",
+						ST: "California",
+						L:  "San Francisco",
+						O:  "CloudFlare",
+						OU: "Systems Engineering",
+					},
+				},
+				CN:         "cloudflare.com",
+				Hosts:      []string{"cloudflare.com", "www.cloudflare.com"},
+				KeyRequest: &KeyRequest{A: algo},
+			}
+			csrBytes, keyBytes, err := ParseRequest(req)
+			if err != nil {
+				t.Fatalf("ParseRequest() failed: %v", err)
+			}
+
+			// Verify key PEM block type
+			block, _ := pem.Decode(keyBytes)
+			if block == nil {
+				t.Fatal("failed to decode private key PEM")
+			}
+			if block.Type != "PRIVATE KEY" {
+				t.Fatalf("expected PEM type 'PRIVATE KEY', got %q", block.Type)
+			}
+
+			// Verify round-trip via PKCS#8
+			parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+			if err != nil {
+				t.Fatalf("ParsePKCS8PrivateKey() failed: %v", err)
+			}
+			if _, ok := parsed.(*mldsa.PrivateKey); !ok {
+				t.Fatalf("expected *mldsa.PrivateKey, got %T", parsed)
+			}
+
+			// Verify CSR
+			csrBlock, _ := pem.Decode(csrBytes)
+			if csrBlock == nil {
+				t.Fatal("failed to decode CSR PEM")
+			}
+			csr, err := x509.ParseCertificateRequest(csrBlock.Bytes)
+			if err != nil {
+				t.Fatalf("ParseCertificateRequest() failed: %v", err)
+			}
+			if csr.PublicKeyAlgorithm != x509.MLDSA {
+				t.Fatalf("expected PublicKeyAlgorithm MLDSA, got %v", csr.PublicKeyAlgorithm)
+			}
+		})
+	}
+}
+
 func TestRSAKeyGeneration(t *testing.T) {
 	var rsakey *rsa.PrivateKey
 
@@ -406,6 +540,10 @@ func TestDefaultKeyRequest(t *testing.T) {
 		if DefaultKeyRequest.Algo() != "ecdsa" {
 			t.Fatal("Invalid default key request.")
 		}
+	case "Ed25519 PRIVATE KEY":
+		if DefaultKeyRequest.Algo() != "ed25519" {
+			t.Fatal("Invalid default key request.")
+		}
 	}
 }
 
@@ -425,6 +563,29 @@ func TestRSACertRequest(t *testing.T) {
 		CN:         "cloudflare.com",
 		Hosts:      []string{"cloudflare.com", "www.cloudflare.com", "jdoe@example.com", "https://www.cloudflare.com"},
 		KeyRequest: &KeyRequest{"rsa", 2048},
+	}
+	_, _, err := ParseRequest(req)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+}
+
+// TestED25519CertRequest validates parsing a certificate request with an
+// ED25519 key.
+func TestED25519CertRequest(t *testing.T) {
+	var req = &CertificateRequest{
+		Names: []Name{
+			{
+				C:  "US",
+				ST: "California",
+				L:  "San Francisco",
+				O:  "CloudFlare",
+				OU: "Systems Engineering",
+			},
+		},
+		CN:         "cloudflare.com",
+		Hosts:      []string{"cloudflare.com", "www.cloudflare.com", "jdoe@example.com", "https://www.cloudflare.com"},
+		KeyRequest: &KeyRequest{A: "ed25519"},
 	}
 	_, _, err := ParseRequest(req)
 	if err != nil {
@@ -660,6 +821,59 @@ func TestGenerate(t *testing.T) {
 	}
 }
 
+func TestGenerateASN1(t *testing.T) {
+	var req = &CertificateRequest{
+		Names: []Name{
+			{
+				C:  "US",
+				ST: "California",
+				L:  "San Francisco",
+				O:  "CloudFlare",
+				OU: "Systems Engineering",
+			},
+		},
+		CN:         "cloudflare.com",
+		Hosts:      []string{"cloudflare.com", "www.cloudflare.com", "192.168.0.1", "jdoe@example.com", "https://www.cloudflare.com"},
+		KeyRequest: &KeyRequest{"ecdsa", 256},
+	}
+
+	key, err := req.KeyRequest.Generate()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	priv, ok := key.(crypto.Signer)
+	if !ok {
+		t.Fatal("Private key is not a signer.")
+	}
+
+	csrDER, err := GenerateDER(priv, req)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	csr, err := helpers.ParseCSRDER(csrDER)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+
+	if len(csr.DNSNames) != 2 {
+		t.Fatal("SAN parsing error")
+	}
+
+	if len(csr.IPAddresses) != 1 {
+		t.Fatal("SAN parsing error")
+	}
+
+	if len(csr.EmailAddresses) != 1 {
+		t.Fatal("SAN parsing error")
+	}
+
+	if len(csr.URIs) != 1 {
+		t.Fatal("SAN parsing error")
+	}
+}
+
 // TestReGenerate ensures Regenerate() is abel to use the provided CSR as a template for signing a new
 // CSR using priv.
 func TestReGenerate(t *testing.T) {
@@ -755,7 +969,7 @@ func TestBadReGenerate(t *testing.T) {
 var testECDSACertificateFile = "testdata/test-ecdsa-ca.pem"
 
 func TestExtractCertificateRequest(t *testing.T) {
-	certPEM, err := ioutil.ReadFile(testECDSACertificateFile)
+	certPEM, err := os.ReadFile(testECDSACertificateFile)
 	if err != nil {
 		t.Fatal(err)
 	}

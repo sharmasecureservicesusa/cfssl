@@ -6,17 +6,20 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
 	goerr "errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +57,7 @@ const (
 const (
 	sha2Warning          = "The bundle contains certificates signed with advanced hash functions such as SHA2, which are problematic for certain operating systems, e.g. Windows XP SP2."
 	ecdsaWarning         = "The bundle contains ECDSA signatures, which are problematic for certain operating systems, e.g. Windows XP, Android 2.2 and Android 2.3."
+	mldsaWarning         = "The bundle contains ML-DSA keys, which many operating systems and TLS clients do not support yet."
 	expiringWarningStub  = "The bundle is expiring within 30 days."
 	untrustedWarningStub = "The bundle may not be trusted by the following platform(s):"
 	ubiquityWarning      = "Unable to measure bundle ubiquity: No platform metadata present."
@@ -71,12 +75,14 @@ type Bundler struct {
 
 type options struct {
 	keyUsages []x509.ExtKeyUsage
+	dialTLS   func(*net.Dialer, string, string, *tls.Config) (*tls.Conn, error)
 }
 
 var defaultOptions = options{
 	keyUsages: []x509.ExtKeyUsage{
 		x509.ExtKeyUsageAny,
 	},
+	dialTLS: tls.DialWithDialer,
 }
 
 // An Option sets options such as allowed key usages, etc.
@@ -99,7 +105,7 @@ func NewBundler(caBundleFile, intBundleFile string, opt ...Option) (*Bundler, er
 
 	if caBundleFile != "" {
 		log.Debug("Loading CA bundle: ", caBundleFile)
-		caBundle, err = ioutil.ReadFile(caBundleFile)
+		caBundle, err = os.ReadFile(caBundleFile)
 		if err != nil {
 			log.Errorf("root bundle failed to load: %v", err)
 			return nil, errors.Wrap(errors.RootError, errors.ReadFailed, err)
@@ -108,7 +114,7 @@ func NewBundler(caBundleFile, intBundleFile string, opt ...Option) (*Bundler, er
 
 	if intBundleFile != "" {
 		log.Debug("Loading Intermediate bundle: ", intBundleFile)
-		intBundle, err = ioutil.ReadFile(intBundleFile)
+		intBundle, err = os.ReadFile(intBundleFile)
 		if err != nil {
 			log.Errorf("intermediate bundle failed to load: %v", err)
 			return nil, errors.Wrap(errors.IntermediatesError, errors.ReadFailed, err)
@@ -199,7 +205,7 @@ func (b *Bundler) VerifyOptions() x509.VerifyOptions {
 // and returns the bundle built from that key and the certificate(s).
 func (b *Bundler) BundleFromFile(bundleFile, keyFile string, flavor BundleFlavor, password string) (*Bundle, error) {
 	log.Debug("Loading Certificate: ", bundleFile)
-	certsRaw, err := ioutil.ReadFile(bundleFile)
+	certsRaw, err := os.ReadFile(bundleFile)
 	if err != nil {
 		return nil, errors.Wrap(errors.CertificateError, errors.ReadFailed, err)
 	}
@@ -208,7 +214,7 @@ func (b *Bundler) BundleFromFile(bundleFile, keyFile string, flavor BundleFlavor
 	// Load private key PEM only if a file is given
 	if keyFile != "" {
 		log.Debug("Loading private key: ", keyFile)
-		keyPEM, err = ioutil.ReadFile(keyFile)
+		keyPEM, err = os.ReadFile(keyFile)
 		if err != nil {
 			log.Debugf("failed to read private key: ", err)
 			return nil, errors.Wrap(errors.PrivateKeyError, errors.ReadFailed, err)
@@ -274,17 +280,24 @@ func (b *Bundler) BundleFromRemote(serverName, ip string, flavor BundleFlavor) (
 	}
 
 	// Dial by IP if present
-	var dialName string
+	host := serverName
 	if ip != "" {
-		dialName = ip + ":443"
-	} else {
-		dialName = serverName + ":443"
+		host = ip
 	}
+	// Accept bracketed IPv6 literals; JoinHostPort would bracket them again.
+	if len(host) >= 3 && host[0] == '[' && host[len(host)-1] == ']' {
+		host = host[1 : len(host)-1]
+	}
+	dialName := net.JoinHostPort(host, "443")
 
 	log.Debugf("bundling from remote %s", dialName)
 
 	dialer := &net.Dialer{Timeout: time.Duration(5) * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", dialName, config)
+	dialTLS := b.opts.dialTLS
+	if dialTLS == nil {
+		dialTLS = tls.DialWithDialer
+	}
+	conn, err := dialTLS(dialer, "tcp", dialName, config)
 	var dialError string
 	// If there's an error in tls.Dial, try again with
 	// InsecureSkipVerify to fetch the remote bundle to (re-)bundle
@@ -298,7 +311,7 @@ func (b *Bundler) BundleFromRemote(serverName, ip string, flavor BundleFlavor) (
 		// dial again with InsecureSkipVerify
 		log.Debugf("try again with InsecureSkipVerify.")
 		config.InsecureSkipVerify = true
-		conn, err = tls.DialWithDialer(dialer, "tcp", dialName, config)
+		conn, err = dialTLS(dialer, "tcp", dialName, config)
 		if err != nil {
 			log.Debugf("dial with InsecureSkipVerify failed: %v", err)
 			return nil, errors.Wrap(errors.DialError, errors.Unknown, err)
@@ -344,7 +357,7 @@ func fetchRemoteCertificate(certURL string) (fi *fetchedIntermediate, err error)
 
 	defer resp.Body.Close()
 	var certData []byte
-	certData, err = ioutil.ReadAll(resp.Body)
+	certData, err = io.ReadAll(resp.Body)
 	if err != nil {
 		log.Debugf("failed to read response body: %v", err)
 		return
@@ -398,10 +411,7 @@ func isSelfSigned(cert *x509.Certificate) bool {
 }
 
 func isChainRootNode(cert *x509.Certificate) bool {
-	if isSelfSigned(cert) {
-		return true
-	}
-	return false
+	return isSelfSigned(cert)
 }
 
 func (b *Bundler) verifyChain(chain []*fetchedIntermediate) bool {
@@ -442,7 +452,7 @@ func (b *Bundler) verifyChain(chain []*fetchedIntermediate) bool {
 
 			log.Debugf("write intermediate to stash directory: %s", fileName)
 			// If the write fails, verification should not fail.
-			err = ioutil.WriteFile(fileName, pem.EncodeToMemory(&block), 0644)
+			err = os.WriteFile(fileName, pem.EncodeToMemory(&block), 0644)
 			if err != nil {
 				log.Errorf("failed to write new intermediate: %v", err)
 			} else {
@@ -555,7 +565,7 @@ func (b *Bundler) fetchIntermediates(certs []*x509.Certificate) (err error) {
 
 // Bundle takes an X509 certificate (already in the
 // Certificate structure), a private key as crypto.Signer in one of the appropriate
-// formats (i.e. *rsa.PrivateKey or *ecdsa.PrivateKey, or even a opaque key), using them to
+// formats (i.e. *rsa.PrivateKey, *ecdsa.PrivateKey or ed25519.PrivateKey, or even a opaque key), using them to
 // build a certificate bundle.
 func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor BundleFlavor) (*Bundle, error) {
 	log.Infof("bundling certificate for %+v", certs[0].Subject)
@@ -576,7 +586,6 @@ func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor Bu
 	if key != nil {
 		switch {
 		case cert.PublicKeyAlgorithm == x509.RSA:
-
 			var rsaPublicKey *rsa.PublicKey
 			if rsaPublicKey, ok = key.Public().(*rsa.PublicKey); !ok {
 				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
@@ -592,15 +601,33 @@ func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor Bu
 			if cert.PublicKey.(*ecdsa.PublicKey).X.Cmp(ecdsaPublicKey.X) != 0 {
 				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
 			}
+		case cert.PublicKeyAlgorithm == x509.Ed25519:
+			var ed25519PublicKey ed25519.PublicKey
+			if ed25519PublicKey, ok = key.Public().(ed25519.PublicKey); !ok {
+				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
+			}
+			if !(bytes.Equal(cert.PublicKey.(ed25519.PublicKey), ed25519PublicKey)) {
+				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
+			}
+		case cert.PublicKeyAlgorithm == x509.MLDSA:
+			var mldsaPublicKey *mldsa.PublicKey
+			if mldsaPublicKey, ok = key.Public().(*mldsa.PublicKey); !ok {
+				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
+			}
+			if !cert.PublicKey.(*mldsa.PublicKey).Equal(mldsaPublicKey) {
+				return nil, errors.New(errors.PrivateKeyError, errors.KeyMismatch)
+			}
 		default:
-			return nil, errors.New(errors.PrivateKeyError, errors.NotRSAOrECC)
+			return nil, errors.New(errors.PrivateKeyError, errors.NotRSAOrECCOrEd25519)
 		}
 	} else {
 		switch {
 		case cert.PublicKeyAlgorithm == x509.RSA:
 		case cert.PublicKeyAlgorithm == x509.ECDSA:
+		case cert.PublicKeyAlgorithm == x509.Ed25519:
+		case cert.PublicKeyAlgorithm == x509.MLDSA:
 		default:
-			return nil, errors.New(errors.PrivateKeyError, errors.NotRSAOrECC)
+			return nil, errors.New(errors.PrivateKeyError, errors.NotRSAOrECCOrEd25519)
 		}
 	}
 
@@ -681,10 +708,10 @@ func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor Bu
 		statusCode |= errors.BundleNotUbiquitousBit
 		messages = append(messages, sha2Warning)
 	}
-	// Check if bundle contains ECDSA signatures.
+	// Check if bundle contains ECDSA or ML-DSA keys.
 	if ubiquity.ChainKeyAlgoUbiquity(bundle.Chain) <= ubiquity.ECDSA256Ubiquity {
 		statusCode |= errors.BundleNotUbiquitousBit
-		messages = append(messages, ecdsaWarning)
+		messages = append(messages, keyAlgoWarnings(bundle.Chain)...)
 	}
 
 	// when forcing a bundle, bundle ubiquity doesn't matter
@@ -706,13 +733,7 @@ func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor Bu
 		}
 	}
 
-	// Check if there is any platform that rejects the chain because of SHA1 deprecation.
-	sha1Msgs := ubiquity.SHA1DeprecationMessages(bundle.Chain)
-	if len(sha1Msgs) > 0 {
-		log.Debug("Populate SHA1 deprecation warning.")
-		statusCode |= errors.BundleNotUbiquitousBit
-		messages = append(messages, sha1Msgs...)
-	}
+	statusCode, messages = addSHA1DeprecationWarnings(statusCode, messages, bundle.Chain)
 
 	bundle.Status = &BundleStatus{ExpiringSKIs: getSKIs(bundle.Chain, expiringCerts), Code: statusCode, Messages: messages, Untrusted: untrusted}
 
@@ -733,6 +754,38 @@ func (b *Bundler) Bundle(certs []*x509.Certificate, key crypto.Signer, flavor Bu
 
 	log.Debugf("bundle complete")
 	return bundle, nil
+}
+
+func addSHA1DeprecationWarnings(statusCode int, messages []string, chain []*x509.Certificate) (int, []string) {
+	sha1Messages := ubiquity.SHA1DeprecationMessages(chain)
+	if len(sha1Messages) == 0 {
+		return statusCode, messages
+	}
+
+	log.Debug("Populate SHA1 deprecation warning.")
+	statusCode |= errors.BundleNotUbiquitousBit
+	return statusCode, append(messages, sha1Messages...)
+}
+
+// keyAlgoWarnings names the non-ubiquitous public-key algorithms in chain.
+// Chains without an ML-DSA key always get the ECDSA warning, which is also
+// what key algorithms that ubiquity cannot score have historically received.
+func keyAlgoWarnings(chain []*x509.Certificate) []string {
+	hasMLDSA := chainHasKeyAlgo(chain, x509.MLDSA)
+	var warnings []string
+	if !hasMLDSA || chainHasKeyAlgo(chain, x509.ECDSA) {
+		warnings = append(warnings, ecdsaWarning)
+	}
+	if hasMLDSA {
+		warnings = append(warnings, mldsaWarning)
+	}
+	return warnings
+}
+
+func chainHasKeyAlgo(chain []*x509.Certificate, algo x509.PublicKeyAlgorithm) bool {
+	return slices.ContainsFunc(chain, func(cert *x509.Certificate) bool {
+		return cert.PublicKeyAlgorithm == algo
+	})
 }
 
 // checkExpiringCerts returns indices of certs that are expiring within 30 days.

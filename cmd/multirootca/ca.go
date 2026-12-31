@@ -2,9 +2,11 @@ package main
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"errors"
 	"flag"
+	"fmt"
 	"net"
 	"net/http"
 
@@ -25,7 +27,7 @@ import (
 func parseSigner(root *config.Root) (signer.Signer, error) {
 	privateKey := root.PrivateKey
 	switch priv := privateKey.(type) {
-	case *rsa.PrivateKey, *ecdsa.PrivateKey:
+	case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey:
 		s, err := local.NewSigner(priv, root.Certificate, signer.DefaultSigAlgo(priv), nil)
 		if err != nil {
 			return nil, err
@@ -39,6 +41,21 @@ func parseSigner(root *config.Root) (signer.Signer, error) {
 	default:
 		return nil, errors.New("unsupported private key type")
 	}
+}
+
+func loadSigners(roots config.RootList, destination map[string]signer.Signer, destinationWhitelists map[string]whitelist.NetACL) error {
+	for label, root := range roots {
+		s, err := parseSigner(root)
+		if err != nil {
+			return fmt.Errorf("load signer %q: %w", label, err)
+		}
+		destination[label] = s
+		if root.ACL != nil {
+			destinationWhitelists[label] = root.ACL
+		}
+		log.Info("loaded signer ", label)
+	}
+	return nil
 }
 
 var (
@@ -65,16 +82,8 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	for label, root := range roots {
-		s, err := parseSigner(root)
-		if err != nil {
-			log.Criticalf("%v", err)
-		}
-		signers[label] = s
-		if root.ACL != nil {
-			whitelists[label] = root.ACL
-		}
-		log.Info("loaded signer ", label)
+	if err := loadSigners(roots, signers, whitelists); err != nil {
+		log.Fatalf("%v", err)
 	}
 
 	defaultLabel = *flagDefaultLabel

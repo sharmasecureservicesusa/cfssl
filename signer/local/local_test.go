@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -12,12 +13,12 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
-	"io/ioutil"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"regexp"
 	"sort"
@@ -31,7 +32,7 @@ import (
 	"github.com/cloudflare/cfssl/helpers"
 	"github.com/cloudflare/cfssl/log"
 	"github.com/cloudflare/cfssl/signer"
-	"github.com/google/certificate-transparency-go"
+	ct "github.com/google/certificate-transparency-go"
 	"github.com/zmap/zlint/v3/lint"
 )
 
@@ -215,13 +216,13 @@ func TestSign(t *testing.T) {
 	}
 
 	// not a csr
-	certPem, err := ioutil.ReadFile("../../helpers/testdata/cert.pem")
+	certPem, err := os.ReadFile("../../helpers/testdata/cert.pem")
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// csr with ip as hostname
-	pem, err := ioutil.ReadFile("testdata/ip.csr")
+	pem, err := os.ReadFile("testdata/ip.csr")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +240,7 @@ func TestSign(t *testing.T) {
 		t.Fatal("A bad case failed to raise an error")
 	}
 
-	pem, err = ioutil.ReadFile("testdata/ex.csr")
+	pem, err = os.ReadFile("testdata/ex.csr")
 	validReq = signer.SignRequest{
 		Request: string(pem),
 		Hosts:   []string{"example.com"},
@@ -295,7 +296,7 @@ const (
 func testSignFile(t *testing.T, certFile string) ([]byte, error) {
 	s := newTestSigner(t)
 
-	pem, err := ioutil.ReadFile(certFile)
+	pem, err := os.ReadFile(certFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,13 +364,19 @@ var csrTests = []csrTest{
 		keyLen:        2048,
 		errorCallback: nil,
 	},
+	{
+		file:          "testdata/ed25519.csr",
+		keyAlgo:       "ed25519",
+		keyLen:        256,
+		errorCallback: nil,
+	},
 }
 
 func TestSignCSRs(t *testing.T) {
 	s := newTestSigner(t)
 	hostname := "cloudflare.com"
 	for _, test := range csrTests {
-		csr, err := ioutil.ReadFile(test.file)
+		csr, err := os.ReadFile(test.file)
 		if err != nil {
 			t.Fatal("CSR loading error:", err)
 		}
@@ -397,7 +404,7 @@ func TestECDSASigner(t *testing.T) {
 	s := newCustomSigner(t, testECDSACaFile, testECDSACaKeyFile)
 	hostname := "cloudflare.com"
 	for _, test := range csrTests {
-		csr, err := ioutil.ReadFile(test.file)
+		csr, err := os.ReadFile(test.file)
 		if err != nil {
 			t.Fatal("CSR loading error:", err)
 		}
@@ -449,7 +456,7 @@ func TestCAIssuing(t *testing.T) {
 		s := newCustomSigner(t, caFile, caKeyFile)
 		s.policy = CAPolicy
 		for j, csr := range interCSRs {
-			csrBytes, _ := ioutil.ReadFile(csr)
+			csrBytes, _ := os.ReadFile(csr)
 			certBytes, err := s.Sign(signer.SignRequest{Hosts: signer.SplitHosts(hostname), Request: string(csrBytes)})
 			if err != nil {
 				t.Fatal(err)
@@ -458,7 +465,7 @@ func TestCAIssuing(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			keyBytes, _ := ioutil.ReadFile(interKeys[j])
+			keyBytes, _ := os.ReadFile(interKeys[j])
 			interKey, _ := helpers.ParsePrivateKeyPEM(keyBytes)
 			interSigner := &Signer{
 				ca:      interCert,
@@ -467,7 +474,7 @@ func TestCAIssuing(t *testing.T) {
 				sigAlgo: signer.DefaultSigAlgo(interKey),
 			}
 			for _, anotherCSR := range interCSRs {
-				anotherCSRBytes, _ := ioutil.ReadFile(anotherCSR)
+				anotherCSRBytes, _ := os.ReadFile(anotherCSR)
 				bytes, err := interSigner.Sign(
 					signer.SignRequest{
 						Hosts:   signer.SplitHosts(hostname),
@@ -564,7 +571,7 @@ func TestPopulateSubjectFromCSR(t *testing.T) {
 
 }
 func TestOverrideSubject(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(fullSubjectCSR)
+	csrPEM, err := os.ReadFile(fullSubjectCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -624,7 +631,7 @@ func TestOverrideSubject(t *testing.T) {
 
 func TestOverwriteHosts(t *testing.T) {
 	for _, csrFile := range []string{testCSR, testSANCSR} {
-		csrPEM, err := ioutil.ReadFile(csrFile)
+		csrPEM, err := os.ReadFile(csrFile)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -702,7 +709,7 @@ func TestOverwriteHosts(t *testing.T) {
 }
 
 func TestOverrideValidity(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(fullSubjectCSR)
+	csrPEM, err := os.ReadFile(fullSubjectCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -904,7 +911,7 @@ func TestCASignPathlen(t *testing.T) {
 	}
 
 	for _, testCase := range csrPathlenTests {
-		csrPEM, err := ioutil.ReadFile(testCase.csrFile)
+		csrPEM, err := os.ReadFile(testCase.csrFile)
 		if err != nil {
 			t.Fatalf("%v", err)
 		}
@@ -964,7 +971,7 @@ func TestCASignPathlen(t *testing.T) {
 }
 
 func TestNoWhitelistSign(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(fullSubjectCSR)
+	csrPEM, err := os.ReadFile(fullSubjectCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1019,7 +1026,7 @@ func TestNoWhitelistSign(t *testing.T) {
 }
 
 func TestWhitelistSign(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(fullSubjectCSR)
+	csrPEM, err := os.ReadFile(fullSubjectCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1088,7 +1095,7 @@ func TestWhitelistSign(t *testing.T) {
 }
 
 func TestNameWhitelistSign(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(fullSubjectCSR)
+	csrPEM, err := os.ReadFile(fullSubjectCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1160,7 +1167,7 @@ func TestNameWhitelistSign(t *testing.T) {
 }
 
 func TestExtensionSign(t *testing.T) {
-	csrPEM, err := ioutil.ReadFile(testCSR)
+	csrPEM, err := os.ReadFile(testCSR)
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1270,7 +1277,7 @@ func TestCTFailure(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	var pem []byte
-	pem, err = ioutil.ReadFile("testdata/ex.csr")
+	pem, err = os.ReadFile("testdata/ex.csr")
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1307,7 +1314,7 @@ func TestCTSuccess(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 	var pem []byte
-	pem, err = ioutil.ReadFile("testdata/ex.csr")
+	pem, err = os.ReadFile("testdata/ex.csr")
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1335,7 +1342,7 @@ func TestReturnPrecert(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
-	csr, err := ioutil.ReadFile("testdata/ex.csr")
+	csr, err := os.ReadFile("testdata/ex.csr")
 	if err != nil {
 		t.Fatalf("%v", err)
 	}
@@ -1457,20 +1464,32 @@ func TestSignFromPrecert(t *testing.T) {
 		t.Fatal("Certificate without SCT list extension was returned")
 	}
 
+	// Find CT poison extension index by OID
+	poisonIdx := -1
+	for i, ext := range precert.Extensions {
+		if ext.Id.Equal(signer.CTPoisonOID) {
+			poisonIdx = i
+			break
+		}
+	}
+	if poisonIdx == -1 {
+		t.Fatal("precert does not contain CT poison extension")
+	}
+
 	// Break poison extension
-	precert.Extensions[7].Value = []byte{1, 3, 3, 7}
+	precert.Extensions[poisonIdx].Value = []byte{1, 3, 3, 7}
 	_, err = testSigner.SignFromPrecert(precert, scts)
 	if err == nil {
 		t.Fatal("SignFromPrecert didn't fail with invalid poison extension")
 	}
 
-	precert.Extensions[7].Critical = false
+	precert.Extensions[poisonIdx].Critical = false
 	_, err = testSigner.SignFromPrecert(precert, scts)
 	if err == nil {
 		t.Fatal("SignFromPrecert didn't fail with non-critical poison extension")
 	}
 
-	precert.Extensions = append(precert.Extensions[:7], precert.Extensions[8:]...)
+	precert.Extensions = append(precert.Extensions[:poisonIdx], precert.Extensions[poisonIdx+1:]...)
 	_, err = testSigner.SignFromPrecert(precert, scts)
 	if err == nil {
 		t.Fatal("SignFromPrecert didn't fail with missing poison extension")
@@ -1486,6 +1505,10 @@ func TestSignFromPrecert(t *testing.T) {
 func TestLint(t *testing.T) {
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	serial := big.NewInt(1337)
+	policyOID, err := x509.OIDFromInts([]uint64{1, 2, 3})
+	if err != nil {
+		t.Fatalf("failed to construct certificate policy OID: %v", err)
+	}
 
 	// jankyTemplate is an x509 cert template that mostly passes through zlint
 	// without errors/warnings. It is used as the basis of both the signer's issuing
@@ -1494,14 +1517,12 @@ func TestLint(t *testing.T) {
 		Subject: pkix.Name{
 			CommonName: "janky.cert",
 		},
-		SerialNumber: serial,
-		NotBefore:    time.Now(),
-		NotAfter:     time.Now().AddDate(0, 0, 90),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		PolicyIdentifiers: []asn1.ObjectIdentifier{
-			{1, 2, 3},
-		},
+		SerialNumber:          serial,
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().AddDate(0, 0, 90),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		Policies:              []x509.OID{policyOID},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		IssuingCertificateURL: []string{"http://ca.cpu"},
@@ -1539,6 +1560,7 @@ func TestLint(t *testing.T) {
 
 	ignoredLintSourcesRegistry, err := lint.GlobalRegistry().Filter(lint.FilterOptions{
 		ExcludeSources: lint.SourceList{lint.CABFBaselineRequirements},
+		ExcludeNames:   []string{"e_ecdsa_allowed_ku"},
 	})
 	if err != nil {
 		t.Fatalf("failed to construct ignoredLintSourcesRegistry: %v", err)
@@ -1566,20 +1588,22 @@ func TestLint(t *testing.T) {
 			name:         "lint results above err level",
 			signer:       lintSigner,
 			lintErrLevel: lint.Notice,
-			expectedErr:  errors.New("pre-issuance linting found 2 error results"),
+			expectedErr:  errors.New("pre-issuance linting found 3 error results"),
 			expectedErrResults: map[string]lint.LintResult{
-				"e_sub_cert_aia_does_not_contain_ocsp_url": lint.LintResult{Status: 6},
-				"e_dnsname_not_valid_tld":                  lint.LintResult{Status: 6},
+				"e_sub_cert_aia_does_not_contain_ocsp_url": {Status: 6},
+				"e_dnsname_not_valid_tld":                  {Status: 6},
+				"e_ecdsa_allowed_ku":                       {Status: 6, Details: "Certificate contains invalid key usage(s): KeyUsageKeyEncipherment"},
 			},
 		},
 		{
 			name:         "lint results below err level",
 			signer:       lintSigner,
 			lintErrLevel: lint.Warn,
-			expectedErr:  errors.New("pre-issuance linting found 2 error results"),
+			expectedErr:  errors.New("pre-issuance linting found 3 error results"),
 			expectedErrResults: map[string]lint.LintResult{
-				"e_sub_cert_aia_does_not_contain_ocsp_url": lint.LintResult{Status: 6},
-				"e_dnsname_not_valid_tld":                  lint.LintResult{Status: 6},
+				"e_sub_cert_aia_does_not_contain_ocsp_url": {Status: 6},
+				"e_dnsname_not_valid_tld":                  {Status: 6},
+				"e_ecdsa_allowed_ku":                       {Status: 6, Details: "Certificate contains invalid key usage(s): KeyUsageKeyEncipherment"},
 			},
 		},
 		{
@@ -1587,9 +1611,10 @@ func TestLint(t *testing.T) {
 			signer:       lintSigner,
 			lintErrLevel: lint.Notice,
 			lintRegistry: ignoredLintNameRegistry,
-			expectedErr:  errors.New("pre-issuance linting found 1 error results"),
+			expectedErr:  errors.New("pre-issuance linting found 2 error results"),
 			expectedErrResults: map[string]lint.LintResult{
-				"e_sub_cert_aia_does_not_contain_ocsp_url": lint.LintResult{Status: 6},
+				"e_sub_cert_aia_does_not_contain_ocsp_url": {Status: 6},
+				"e_ecdsa_allowed_ku":                       {Status: 6, Details: "Certificate contains invalid key usage(s): KeyUsageKeyEncipherment"},
 			},
 		},
 		{
@@ -1610,29 +1635,414 @@ func TestLint(t *testing.T) {
 			} else if err != nil && tc.expectedErr != nil {
 				actual := err.Error()
 				expected := tc.expectedErr.Error()
-				if actual != expected {
-					t.Errorf("Expected err %q got %q", expected, actual)
+				if expected != actual {
+					t.Fatalf("expected: %v, got: %v", expected, actual)
 				}
 				if len(tc.expectedErrResults) > 0 {
 					le, ok := err.(*LintError)
 					if !ok {
 						t.Fatalf("expected LintError type err, got %v", err)
 					}
-					if count := len(le.ErrorResults); count != len(tc.expectedErrResults) {
-						t.Fatalf("expected %d LintError results, got %d", len(tc.expectedErrResults), len(le.ErrorResults))
-					}
-					for name, result := range le.ErrorResults {
-						if result.Status != tc.expectedErrResults[name].Status {
-							t.Errorf("expected error from lint %q to have status %d not %d",
-								name, tc.expectedErrResults[name].Status, result.Status)
-						}
-						if result.Details != tc.expectedErrResults[name].Details {
-							t.Errorf("expected error from lint %q to have details %q not %q",
-								name, tc.expectedErrResults[name].Details, result.Details)
-						}
+					if !reflect.DeepEqual(tc.expectedErrResults, le.ErrorResults) {
+						t.Fatalf("expected: %v, got: %v", tc.expectedErrResults, le.ErrorResults)
 					}
 				}
 			}
 		})
 	}
+}
+
+// createCSRWithExtensions generates a CSR containing the given raw X.509v3
+// extensions. This simulates an attacker injecting extensions into a CSR.
+func createCSRWithExtensions(t *testing.T, extraExts []pkix.Extension) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generating key: %v", err)
+	}
+
+	tmpl := &x509.CertificateRequest{
+		Subject:         pkix.Name{CommonName: "test.example.com"},
+		DNSNames:        []string{"test.example.com"},
+		ExtraExtensions: extraExts,
+	}
+
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
+	if err != nil {
+		t.Fatalf("creating CSR: %v", err)
+	}
+
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+}
+
+// marshalKeyUsage encodes a KeyUsage bitstring into the DER value expected
+// inside an X.509v3 KeyUsage extension (OID 2.5.29.15).
+func marshalKeyUsage(t *testing.T, ku x509.KeyUsage) []byte {
+	t.Helper()
+	// KeyUsage is a bit string where bits are numbered from the MSB.
+	// Go's x509.KeyUsage constants are already bit positions from MSB.
+	var b [2]byte
+	b[0] = byte(ku >> 8) // not used for standard usages below bit 8
+	// Standard key usages fit in one byte for the common ones:
+	// digitalSignature(0), contentCommitment(1), keyEncipherment(2),
+	// dataEncipherment(3), keyAgreement(4), keyCertSign(5), cRLSign(6),
+	// encipherOnly(7)
+	b[0] = 0
+	b[1] = 0
+	if ku&x509.KeyUsageDigitalSignature != 0 {
+		b[0] |= 0x80
+	}
+	if ku&x509.KeyUsageContentCommitment != 0 {
+		b[0] |= 0x40
+	}
+	if ku&x509.KeyUsageKeyEncipherment != 0 {
+		b[0] |= 0x20
+	}
+	if ku&x509.KeyUsageDataEncipherment != 0 {
+		b[0] |= 0x10
+	}
+	if ku&x509.KeyUsageKeyAgreement != 0 {
+		b[0] |= 0x08
+	}
+	if ku&x509.KeyUsageCertSign != 0 {
+		b[0] |= 0x04
+	}
+	if ku&x509.KeyUsageCRLSign != 0 {
+		b[0] |= 0x02
+	}
+	if ku&x509.KeyUsageEncipherOnly != 0 {
+		b[0] |= 0x01
+	}
+	if ku&x509.KeyUsageDecipherOnly != 0 {
+		b[1] |= 0x80
+	}
+
+	// Determine padding bits: find the lowest set bit
+	var usedBytes int
+	var padBits int
+	if b[1] != 0 {
+		usedBytes = 2
+		for i := 0; i < 8; i++ {
+			if b[1]&(1<<uint(i)) != 0 {
+				padBits = i
+				break
+			}
+		}
+	} else {
+		usedBytes = 1
+		for i := 0; i < 8; i++ {
+			if b[0]&(1<<uint(i)) != 0 {
+				padBits = i
+				break
+			}
+		}
+	}
+
+	bs := asn1.BitString{
+		Bytes:     b[:usedBytes],
+		BitLength: usedBytes*8 - padBits,
+	}
+	val, err := asn1.Marshal(bs)
+	if err != nil {
+		t.Fatalf("marshaling KeyUsage: %v", err)
+	}
+	return val
+}
+
+// marshalExtKeyUsage encodes ExtKeyUsage OIDs into the DER value expected
+// inside an X.509v3 ExtKeyUsage extension (OID 2.5.29.37).
+func marshalExtKeyUsage(t *testing.T, ekus []asn1.ObjectIdentifier) []byte {
+	t.Helper()
+	val, err := asn1.Marshal(ekus)
+	if err != nil {
+		t.Fatalf("marshaling ExtKeyUsage: %v", err)
+	}
+	return val
+}
+
+// TestCopyExtensionsDoesNotOverrideKeyUsage verifies that when
+// copy_extensions is enabled, a CSR containing injected KeyUsage and
+// ExtKeyUsage extensions cannot override the signing profile's intended
+// key usage values. This is a regression test for a vulnerability where
+// Go's x509.CreateCertificate gave ExtraExtensions precedence over
+// struct fields, allowing CSR-provided KU/EKU to bypass profile restrictions.
+func TestCopyExtensionsDoesNotOverrideKeyUsage(t *testing.T) {
+	// Profile allows only: digitalSignature + serverAuth
+	profilePolicy := &config.Signing{
+		Default: &config.SigningProfile{
+			Usage:          []string{"digital signature", "server auth"},
+			Expiry:         1 * time.Hour,
+			ExpiryString:   "1h",
+			CopyExtensions: true,
+		},
+	}
+
+	s, err := NewSignerFromFile(testCaFile, testCaKeyFile, profilePolicy)
+	if err != nil {
+		t.Fatalf("creating signer: %v", err)
+	}
+
+	// Attacker CSR injects keyCertSign + cRLSign and codeSigning + emailProtection
+	attackerKU := x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+	attackerEKUs := []asn1.ObjectIdentifier{
+		{1, 3, 6, 1, 5, 5, 7, 3, 3}, // codeSigning
+		{1, 3, 6, 1, 5, 5, 7, 3, 4}, // emailProtection
+	}
+
+	csrPEM := createCSRWithExtensions(t, []pkix.Extension{
+		{
+			Id:       asn1.ObjectIdentifier{2, 5, 29, 15}, // KeyUsage
+			Critical: true,
+			Value:    marshalKeyUsage(t, attackerKU),
+		},
+		{
+			Id:       asn1.ObjectIdentifier{2, 5, 29, 37}, // ExtKeyUsage
+			Critical: false,
+			Value:    marshalExtKeyUsage(t, attackerEKUs),
+		},
+	})
+
+	certPEM, err := s.Sign(signer.SignRequest{
+		Hosts:   []string{"test.example.com"},
+		Request: string(csrPEM),
+	})
+	if err != nil {
+		t.Fatalf("signing: %v", err)
+	}
+
+	cert, err := helpers.ParseCertificatePEM(certPEM)
+	if err != nil {
+		t.Fatalf("parsing signed cert: %v", err)
+	}
+
+	// The cert MUST have only the profile's KeyUsage (digitalSignature),
+	// NOT the attacker's keyCertSign or cRLSign.
+	if cert.KeyUsage&x509.KeyUsageCertSign != 0 {
+		t.Errorf("certificate has keyCertSign — attacker's KeyUsage was not filtered")
+	}
+	if cert.KeyUsage&x509.KeyUsageCRLSign != 0 {
+		t.Errorf("certificate has cRLSign — attacker's KeyUsage was not filtered")
+	}
+	if cert.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		t.Errorf("certificate missing digitalSignature from profile")
+	}
+
+	// The cert MUST have only the profile's EKU (serverAuth),
+	// NOT the attacker's codeSigning or emailProtection.
+	for _, eku := range cert.ExtKeyUsage {
+		switch eku {
+		case x509.ExtKeyUsageCodeSigning:
+			t.Errorf("certificate has codeSigning EKU — attacker's ExtKeyUsage was not filtered")
+		case x509.ExtKeyUsageEmailProtection:
+			t.Errorf("certificate has emailProtection EKU — attacker's ExtKeyUsage was not filtered")
+		}
+	}
+
+	foundServerAuth := false
+	for _, eku := range cert.ExtKeyUsage {
+		if eku == x509.ExtKeyUsageServerAuth {
+			foundServerAuth = true
+			break
+		}
+	}
+	if !foundServerAuth {
+		t.Errorf("certificate missing serverAuth EKU from profile")
+	}
+}
+
+// TestCopyExtensionsAllowsNonManagedOIDs verifies that CopyExtensions
+// still copies through non-security-critical, non-CA-managed extensions
+// (e.g., private-use OIDs). This ensures the blocklist does not break
+// legitimate use cases for copy_extensions.
+func TestCopyExtensionsAllowsNonManagedOIDs(t *testing.T) {
+	profilePolicy := &config.Signing{
+		Default: &config.SigningProfile{
+			Usage:          []string{"digital signature", "server auth"},
+			Expiry:         1 * time.Hour,
+			ExpiryString:   "1h",
+			CopyExtensions: true,
+		},
+	}
+
+	s, err := NewSignerFromFile(testCaFile, testCaKeyFile, profilePolicy)
+	if err != nil {
+		t.Fatalf("creating signer: %v", err)
+	}
+
+	// A private-use extension that should be copied through
+	customOID := asn1.ObjectIdentifier{1, 2, 3, 4, 5, 6, 7}
+	customValue, _ := asn1.Marshal("custom-extension-value")
+
+	csrPEM := createCSRWithExtensions(t, []pkix.Extension{
+		{
+			Id:    customOID,
+			Value: customValue,
+		},
+	})
+
+	certPEM, err := s.Sign(signer.SignRequest{
+		Hosts:   []string{"test.example.com"},
+		Request: string(csrPEM),
+	})
+	if err != nil {
+		t.Fatalf("signing: %v", err)
+	}
+
+	cert, err := helpers.ParseCertificatePEM(certPEM)
+	if err != nil {
+		t.Fatalf("parsing signed cert: %v", err)
+	}
+
+	found := false
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(customOID) {
+			found = true
+			if !bytes.Equal(ext.Value, customValue) {
+				t.Errorf("custom extension value mismatch: got %x, want %x", ext.Value, customValue)
+			}
+			break
+		}
+	}
+	if !found {
+		t.Errorf("custom extension (OID %s) was not copied into the certificate", customOID)
+	}
+}
+
+// TestCopyExtensionsDisabledDoesNotCopy verifies that when copy_extensions
+// is false (the default), CSR extensions are NOT copied — whether they are
+// CA-managed or not.
+func TestCopyExtensionsDisabledDoesNotCopy(t *testing.T) {
+	profilePolicy := &config.Signing{
+		Default: &config.SigningProfile{
+			Usage:          []string{"digital signature", "server auth"},
+			Expiry:         1 * time.Hour,
+			ExpiryString:   "1h",
+			CopyExtensions: false,
+		},
+	}
+
+	s, err := NewSignerFromFile(testCaFile, testCaKeyFile, profilePolicy)
+	if err != nil {
+		t.Fatalf("creating signer: %v", err)
+	}
+
+	customOID := asn1.ObjectIdentifier{1, 2, 3, 4, 5, 6, 7}
+	customValue, _ := asn1.Marshal("should-not-appear")
+
+	csrPEM := createCSRWithExtensions(t, []pkix.Extension{
+		{
+			Id:    customOID,
+			Value: customValue,
+		},
+	})
+
+	certPEM, err := s.Sign(signer.SignRequest{
+		Hosts:   []string{"test.example.com"},
+		Request: string(csrPEM),
+	})
+	if err != nil {
+		t.Fatalf("signing: %v", err)
+	}
+
+	cert, err := helpers.ParseCertificatePEM(certPEM)
+	if err != nil {
+		t.Fatalf("parsing signed cert: %v", err)
+	}
+
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(customOID) {
+			t.Errorf("custom extension (OID %s) should NOT be in cert when CopyExtensions is false", customOID)
+		}
+	}
+}
+
+// TestSignMLDSACSRDefaultProfileKeyUsage verifies that a certificate issued
+// for an ML-DSA CSR under the default profile does not carry keyEncipherment,
+// which RFC 9881 prohibits for ML-DSA subject keys.
+func TestSignMLDSACSRDefaultProfileKeyUsage(t *testing.T) {
+	tests := []struct {
+		name      string
+		newSigner func(t *testing.T) *Signer
+	}{
+		{
+			name: "ECDSACA",
+			newSigner: func(t *testing.T) *Signer {
+				return newCustomSigner(t, testECDSACaFile, testECDSACaKeyFile)
+			},
+		},
+		{
+			name:      "MLDSA65CA",
+			newSigner: newMLDSA65CASigner,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := tt.newSigner(t)
+
+			csrPEM, _, err := csr.ParseRequest(&csr.CertificateRequest{
+				CN:         "mldsa.example.com",
+				Hosts:      []string{"mldsa.example.com"},
+				KeyRequest: &csr.KeyRequest{A: "mldsa44"},
+			})
+			if err != nil {
+				t.Fatalf("generating ML-DSA-44 CSR: %v", err)
+			}
+
+			certPEM, err := s.Sign(signer.SignRequest{Request: string(csrPEM)})
+			if err != nil {
+				t.Fatalf("signing: %v", err)
+			}
+
+			cert, err := helpers.ParseCertificatePEM(certPEM)
+			if err != nil {
+				t.Fatalf("parsing signed cert: %v", err)
+			}
+			if _, ok := cert.PublicKey.(*mldsa.PublicKey); !ok {
+				t.Fatalf("public key type = %T, want *mldsa.PublicKey", cert.PublicKey)
+			}
+			if cert.KeyUsage != x509.KeyUsageDigitalSignature {
+				t.Errorf("KeyUsage = %#b, want %#b (digitalSignature only)", cert.KeyUsage, x509.KeyUsageDigitalSignature)
+			}
+			if err := cert.CheckSignatureFrom(s.ca); err != nil {
+				t.Errorf("CheckSignatureFrom(CA) failed: %v", err)
+			}
+		})
+	}
+}
+
+// newMLDSA65CASigner returns a Signer with the default policy backed by a
+// freshly generated, self-signed ML-DSA-65 CA.
+func newMLDSA65CASigner(t *testing.T) *Signer {
+	t.Helper()
+
+	key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("generating ML-DSA-65 key: %v", err)
+	}
+	now := time.Now()
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "ML-DSA-65 test CA"},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		SignatureAlgorithm:    x509.MLDSA65,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatalf("creating ML-DSA-65 CA certificate: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parsing ML-DSA-65 CA certificate: %v", err)
+	}
+
+	s, err := NewSigner(key, caCert, signer.DefaultSigAlgo(key), nil)
+	if err != nil {
+		t.Fatalf("creating signer: %v", err)
+	}
+	return s
 }

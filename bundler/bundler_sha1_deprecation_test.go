@@ -3,7 +3,7 @@ package bundler
 // This test file contains tests on checking Bundle.Status with SHA-1 deprecation warning.
 import (
 	"crypto/x509"
-	"io/ioutil"
+	"os"
 	"testing"
 	"time"
 
@@ -32,104 +32,154 @@ func TestChromeWarning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	csrBytes, err := ioutil.ReadFile(leafCSR)
+	certBytes := signCSRFile(s, leafCSR, t)
+	intermediateBytes, err := os.ReadFile(sha1Intermediate)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	signingRequest := signer.SignRequest{Request: string(csrBytes)}
-
-	certBytes, err := s.Sign(signingRequest)
+	rootBytes, err := os.ReadFile(sha1CA)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Bundle a leaf cert with default 1 year expiration
-	bundle, err := b.BundleFromPEMorDER(certBytes, nil, Ubiquitous, "")
+	leaf, err := helpers.ParseCertificatePEM(certBytes)
 	if err != nil {
-		t.Fatal("bundling failed: ", err)
+		t.Fatal(err)
 	}
+	intermediate, err := helpers.ParseCertificatePEM(intermediateBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := helpers.ParseCertificatePEM(rootBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullChain := []*x509.Certificate{leaf, intermediate, root}
 
-	// should be not ubiquitous due to SHA2 and ECDSA support issues in legacy platforms
-	if bundle.Status.Code&errors.BundleNotUbiquitousBit != errors.BundleNotUbiquitousBit {
-		t.Fatal("Incorrect bundle status code. Bundle status code:", bundle.Status.Code)
-	}
+	// Go 1.24 also rejects SHA-1 in Certificate.CheckSignatureFrom, so a Force
+	// bundle cannot carry this full chain through partialVerify. Exercise the
+	// bundler's status integration directly below that verifier boundary.
+	statusCode, messages := addSHA1DeprecationWarnings(0, nil, fullChain)
+	directBundle := &Bundle{Status: &BundleStatus{Code: statusCode, Messages: messages}}
+	checkSHA1Warnings(t, directBundle, fullChain)
 
-	fullChain := append(bundle.Chain, bundle.Root)
-	sha1Msgs := ubiquity.SHA1DeprecationMessages(fullChain)
-	// Since the new SHA-1 cert is expired after 2015, it definitely trigger Chrome's deprecation policies.
-	if len(sha1Msgs) == 0 {
-		t.Fatal("SHA1 Deprecation Message should not be empty")
-	}
-	// check SHA1 deprecation warnings
-	var sha1MsgNotFound bool
-	for _, sha1Msg := range sha1Msgs {
-		foundMsg := false
-		for _, message := range bundle.Status.Messages {
-			if message == sha1Msg {
-				foundMsg = true
-			}
+	t.Run("verified chain", func(t *testing.T) {
+		if !supportsSHA1Verification(leaf, intermediate, root) {
+			t.Skip("crypto/x509 rejects SHA-1 certificate signatures")
 		}
-		if !foundMsg {
-			sha1MsgNotFound = true
-			break
-		}
-	}
-	if sha1MsgNotFound {
-		t.Fatalf("Incorrect bundle status messages. Bundle status messages:%v, expected to contain: %v\n", bundle.Status.Messages, sha1Msgs)
-	}
 
+		bundle, err := b.BundleFromPEMorDER(certBytes, nil, Ubiquitous, "")
+		if err != nil {
+			t.Fatal("bundling failed: ", err)
+		}
+		fullChain := append(append([]*x509.Certificate{}, bundle.Chain...), bundle.Root)
+		checkSHA1Warnings(t, bundle, fullChain)
+	})
 }
 
 func TestSHA2Preferences(t *testing.T) {
-	// create a CA signer and signs a new intermediate with SHA-1
-	sha1CASigner := makeCASignerFromFile(sha1CA, sha1CAKey, x509.SHA1WithRSA, t)
-	// create a CA signer and signs a new intermediate with SHA-2
-	sha2CASigner := makeCASignerFromFile(sha1CA, sha1CAKey, x509.SHA256WithRSA, t)
-
-	// sign two different intermediates
-	sha1InterBytes := signCSRFile(sha1CASigner, intermediateCSR, t)
-	sha2InterBytes := signCSRFile(sha2CASigner, intermediateCSR, t)
-
-	interKeyBytes, err := ioutil.ReadFile(intermediateKey)
+	sha1InterBytes, err := os.ReadFile(sha1Intermediate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha2InterBytes, err := os.ReadFile(sha2Intermediate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootBytes, err := os.ReadFile(sha1CA)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// create a intermediate signer from SHA-1 intermediate cert/key
-	sha2InterSigner := makeCASigner(sha1InterBytes, interKeyBytes, x509.SHA256WithRSA, t)
-	// sign a leaf cert
+	sha1Inter, err := helpers.ParseCertificatePEM(sha1InterBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha2Inter, err := helpers.ParseCertificatePEM(sha2InterBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := helpers.ParseCertificatePEM(rootBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha1Inter.SignatureAlgorithm != x509.SHA1WithRSA {
+		t.Fatalf("SHA-1 fixture uses %v", sha1Inter.SignatureAlgorithm)
+	}
+
+	sha2InterSigner := makeCASigner(sha1InterBytes, mustReadFile(intermediateKey), x509.SHA256WithRSA, t)
 	leafBytes := signCSRFile(sha2InterSigner, leafCSR, t)
-
-	// create a bundler with SHA-1 and SHA-2 intermediate certs of same key.
-	b := newCustomizedBundlerFromFile(t, sha1CA, sha1Intermediate, "")
+	leaf, err := helpers.ParseCertificatePEM(leafBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sha1Inter, _ := helpers.ParseCertificatePEM(sha1InterBytes)
-	sha2Inter, _ := helpers.ParseCertificatePEM(sha2InterBytes)
-	b.IntermediatePool.AddCert(sha1Inter)
-	b.IntermediatePool.AddCert(sha2Inter)
 
-	bundle, err := b.BundleFromPEMorDER(leafBytes, nil, Ubiquitous, "")
-	if err != nil {
-		t.Fatal("bundling failed: ", err)
+	originalPlatforms := ubiquity.Platforms
+	ubiquity.Platforms = nil
+	t.Cleanup(func() { ubiquity.Platforms = originalPlatforms })
+	chains := ubiquitousChains([][]*x509.Certificate{
+		{leaf, sha1Inter, root},
+		{leaf, sha2Inter, root},
+	})
+	if len(chains) != 1 || chains[0][1].SignatureAlgorithm != x509.SHA256WithRSA {
+		t.Fatal("ubiquity selection did not prefer the SHA-2-homogeneous chain")
 	}
 
-	if bundle.Chain[1].SignatureAlgorithm != x509.SHA256WithRSA {
-		t.Fatal("ubiquity selection by SHA-2 homogenity failed.")
-	}
+	t.Run("verified chain", func(t *testing.T) {
+		if !supportsSHA1Verification(leaf, sha1Inter, root) {
+			t.Skip("crypto/x509 rejects SHA-1 certificate signatures")
+		}
 
+		b, err := NewBundlerFromPEM(rootBytes, append(append([]byte{}, sha1InterBytes...), sha2InterBytes...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle, err := b.BundleFromPEMorDER(leafBytes, nil, Ubiquitous, "")
+		if err != nil {
+			t.Fatal("bundling failed: ", err)
+		}
+		if len(bundle.Chain) < 2 || bundle.Chain[1].SignatureAlgorithm != x509.SHA256WithRSA {
+			t.Fatal("ubiquity selection by SHA-2 homogeneity failed")
+		}
+	})
+}
+
+func checkSHA1Warnings(t *testing.T, bundle *Bundle, fullChain []*x509.Certificate) {
+	t.Helper()
+
+	want := ubiquity.SHA1DeprecationMessages(fullChain)
+	if len(want) == 0 {
+		t.Fatal("SHA-1 deprecation messages should not be empty")
+	}
+	for _, wantMessage := range want {
+		if !containsString(bundle.Status.Messages, wantMessage) {
+			t.Fatalf("bundle messages %v do not contain %q", bundle.Status.Messages, wantMessage)
+		}
+	}
+	if bundle.Status.Code&errors.BundleNotUbiquitousBit == 0 {
+		t.Fatalf("bundle status code %d does not mark the chain as non-ubiquitous", bundle.Status.Code)
+	}
+}
+
+func supportsSHA1Verification(leaf, intermediate, root *x509.Certificate) bool {
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	intermediates := x509.NewCertPool()
+	intermediates.AddCert(intermediate)
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	return err == nil
 }
 
 func makeCASignerFromFile(certFile, keyFile string, sigAlgo x509.SignatureAlgorithm, t *testing.T) signer.Signer {
-	certBytes, err := ioutil.ReadFile(certFile)
+	certBytes, err := os.ReadFile(certFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	keyBytes, err := ioutil.ReadFile(keyFile)
+	keyBytes, err := os.ReadFile(keyFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +218,7 @@ func makeCASigner(certBytes, keyBytes []byte, sigAlgo x509.SignatureAlgorithm, t
 }
 
 func signCSRFile(s signer.Signer, csrFile string, t *testing.T) []byte {
-	csrBytes, err := ioutil.ReadFile(csrFile)
+	csrBytes, err := os.ReadFile(csrFile)
 	if err != nil {
 		t.Fatal(err)
 	}
